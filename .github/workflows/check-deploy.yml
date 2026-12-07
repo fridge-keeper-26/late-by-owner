@@ -1,0 +1,105 @@
+# 검사 → 통과했을 때만 배포. PR에서는 검사만 돈다.
+# 실행 조건 세 가지: main에 병합 · 수동 실행(Run workflow) · 매일 예약(한국 시각 07:17)
+# 순서는 check(채점) → build(사이트 묶음 만들기) → deploy(올리기). 묶음을 만드는 일과 올리는 일을 다른 단계로 나눈 이유:
+# 한 단계 안에서 곧바로 올리면 방금 만든 묶음을 GitHub가 아직 못 찾아 실패하는 일이 있었다(11/25 두 번 확인).
+name: check-deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 7 * * *"        # 정각을 피해 17분. 한국 시각 매일 아침
+      timezone: "Asia/Seoul"
+
+# 기본 권한은 읽기만. 사이트 쓰기 권한은 build·deploy 단계에서만 따로 준다. 이 워크플로에는 키(비밀값)가 없다.
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # 검사표 10줄을 돌린다. 기대와 하나라도 다르면 여기서 실패로 끝나고 아래 build·deploy는 돌지 않는다.
+      - name: 검사표 실행
+        run: node tests/check.js --json status.json
+      # 화면에 보여 줄 「마지막 갱신 · 검사 n/N 통과 · 판」 값을 다음 단계로 넘긴다.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: status
+          path: status.json
+
+  build:
+    needs: check                                   # 검사가 통과해야만 시작한다
+    if: github.event_name != 'pull_request'        # PR에서는 배포 준비도 하지 않는다
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: status
+          path: docs
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+  deploy:
+    needs: build                                   # 묶음이 만들어진 뒤에 올린다
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+  notify-failure:
+    needs: [check, build, deploy]
+    # 앞 단계(check · build · deploy) 중 하나라도 실패했을 때만 돈다. PR 실행은 제외(병합 전 시험 빨강까지 이슈로 만들지 않기 위해).
+    if: ${{ failure() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write                                # 이 단계에만 이슈 쓰기 권한을 더한다
+    steps:
+      - name: 실패 이슈 열기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          CHECK: ${{ needs.check.result }}
+          BUILD: ${{ needs.build.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+        run: |
+          DAY=$(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M')
+          {
+            echo "자동으로 열린 이슈입니다 (check-deploy 워크플로)."
+            echo ""
+            echo "- 실행 링크: $RUN_URL"
+            echo "- 실행 계기: $EVENT / 브랜치: $REF / 커밋: ${SHA:0:7}"
+            echo "- 단계 결과: check=$CHECK · build=$BUILD · deploy=$DEPLOY"
+            echo ""
+            echo "닫을 때 세 줄을 남깁니다: 무엇이 깨졌나 · 언제 알았나(메일 시각) · 무엇으로 되돌렸나(되돌림 커밋 링크) · 깨져 있던 시간 n분"
+          } > body.md
+          gh issue create --repo "$REPO" --label bug \
+            --title "[자동] 실행 실패 — $DAY · $RUN_URL" \
+            --body-file body.md
+     
